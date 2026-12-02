@@ -52,6 +52,7 @@ function routedFetch(routes: Record<string, (init?: RequestInit) => Response | P
 interface Harness {
 	tools: Map<string, any>;
 	commands: Map<string, any>;
+	events: Map<string, any>;
 	notes: any[];
 	notify: ReturnType<typeof vi.fn>;
 }
@@ -59,15 +60,17 @@ interface Harness {
 function loadExtension(): Harness {
 	const tools = new Map<string, any>();
 	const commands = new Map<string, any>();
+	const events = new Map<string, any>();
 	const notes: any[] = [];
 	const notify = vi.fn();
 	const api = {
 		registerTool: (tool: any) => tools.set(tool.name, tool),
 		registerCommand: (name: string, command: any) => commands.set(name, command),
+		on: (name: string, handler: any) => events.set(name, handler),
 		sendMessage: (message: any) => notes.push(message),
 	};
 	extension(api as never);
-	return { tools, commands, notes, notify };
+	return { tools, commands, events, notes, notify };
 }
 
 describe("venice_generate_video failure results carry the queue_id", () => {
@@ -212,5 +215,17 @@ describe("venice_generate_video failure results carry the queue_id", () => {
 		const ctx = { ui: { notify, select: vi.fn() } };
 		await videogen.handler("", ctx);
 		expect(notify).toHaveBeenCalledWith(expect.stringContaining("[-e /uploads/end.png]"), "warning");
+	});
+});
+
+describe("video-model status publication", () => {
+	it("publishes structured video-model status on session_start", async () => {
+		const { events } = loadExtension();
+		const setStatus = vi.fn();
+		await events.get("session_start")?.({}, { ui: { setStatus } });
+		expect(setStatus).toHaveBeenCalledTimes(1);
+		const [key, raw] = setStatus.mock.calls[0];
+		expect(key).toBe("video-model");
+		expect(JSON.parse(raw)).toMatchObject({ model: expect.any(String), source: expect.stringMatching(/^(override|env|default)$/) });
 	});
 });

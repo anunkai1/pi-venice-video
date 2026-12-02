@@ -597,6 +597,20 @@ export default function (pi: ExtensionAPI): void {
 		},
 	});
 
+	const publishVideoModelStatus = (
+		ui?: { setStatus?: (key: string, text: string | undefined) => void },
+	): void => {
+		const override = readVideoModelOverride();
+		const env = process.env.VENICE_VIDEO_MODEL?.trim() ?? "";
+		const model = override || env || DEFAULT_VIDEO_MODEL;
+		const source = override ? "override" : env ? "env" : "default";
+		ui?.setStatus?.("video-model", JSON.stringify({ model, source }));
+	};
+
+	pi.on("session_start", async (_event, ctx) => {
+		publishVideoModelStatus(ctx.ui);
+	});
+
 	pi.registerCommand("videomodel", {
 		description: "Select the active Venice video-generation model from the live catalog",
 		handler: async (_args, ctx) => {
@@ -622,6 +636,7 @@ export default function (pi: ExtensionAPI): void {
 			const id = modelIdFromOption(picked);
 			if (!id) return;
 			persistVideoModelOverride(id);
+			publishVideoModelStatus(ctx.ui);
 			ctx.ui.notify(`video model set to ${id} (Venice)`, "info");
 		},
 	});
