@@ -6,21 +6,22 @@
  */
 
 import { spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
 	existsSync,
 	mkdirSync,
+	readdirSync,
 	readFileSync,
 	renameSync,
 	rmSync,
+	statSync,
 	writeFileSync,
 } from "node:fs";
-import { open, readdir, rename, stat, unlink } from "node:fs/promises";
+import { open, rename, stat, unlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
 	OUTPUT_URL_PREFIX,
-	UPLOAD_RESERVATION_PREFIX,
 	UploadStorageQuotaError,
 	VENICE_BASE,
 	ensureOutputDir,
@@ -32,6 +33,7 @@ import {
 	sleep,
 	uploadStorageUsageBytes,
 	withTimeout,
+	withUploadStorageQuota,
 } from "pi-image-core";
 
 export {
@@ -60,8 +62,11 @@ export const DEFAULT_DOWNLOAD_TIMEOUT_MS = 120_000;
 export const DEFAULT_MODEL_CACHE_TTL_MS = 5 * 60_000;
 export const MAX_TRANSIENT_POLL_ERRORS = 5;
 
-const MAX_SAVED_JOBS = 50;
 const JOB_MAX_AGE_MS = 48 * 60 * 60_000;
+
+function fingerprint(value: string): string {
+	return createHash("sha256").update(value).digest("hex");
+}
 
 export function maxVideoBytes(): number {
 	const parsed = Number.parseInt(process.env.PI_VIDEO_MAX_BYTES ?? "", 10);
@@ -133,6 +138,7 @@ export function resolveVideoModel(explicit?: string | null): string {
 export interface SavedVideoJob {
 	queue_id: string;
 	model: string;
+	key_id?: string;
 	download_url?: string;
 	prompt?: string;
 	quote_usd?: number;
@@ -142,44 +148,51 @@ export interface SavedVideoJob {
 	created_at: number;
 }
 
-export function videoJobsFile(): string {
-	return join(process.env.HOME ?? homedir(), ".config", "acb", "video-jobs.json");
-}
-
-function readJobsMap(): Record<string, SavedVideoJob> {
-	try {
-		const file = videoJobsFile();
-		if (!existsSync(file)) return {};
-		const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
-		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			return parsed as Record<string, SavedVideoJob>;
-		}
-	} catch {
-		/* fall through */
-	}
-	return {};
+function videoJobsDir(): string {
+	return join(process.env.HOME ?? homedir(), ".config", "acb", "video-jobs");
 }
 
 export function saveVideoJob(job: SavedVideoJob): void {
-	const file = videoJobsFile();
-	mkdirSync(join(file, ".."), { recursive: true, mode: 0o700 });
-	const now = Date.now();
-	const current = readJobsMap();
-	current[job.queue_id] = job;
-	const fresh = Object.values(current)
-		.filter((entry) => entry && typeof entry.queue_id === "string" && now - (entry.created_at || 0) < JOB_MAX_AGE_MS)
-		.sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
-		.slice(0, MAX_SAVED_JOBS);
-	const out: Record<string, SavedVideoJob> = {};
-	for (const entry of fresh) out[entry.queue_id] = entry;
-	const tmp = `${file}.${process.pid}.tmp`;
-	writeFileSync(tmp, `${JSON.stringify(out, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
-	renameSync(tmp, file);
+	const dir = videoJobsDir();
+	mkdirSync(dir, { recursive: true, mode: 0o700 });
+	// One atomic record per job: no shared read-modify-write across Pi processes.
+	const file = join(dir, `${fingerprint(job.queue_id)}.json`);
+	const tmp = `${file}.${randomUUID()}.tmp`;
+	try {
+		writeFileSync(tmp, `${JSON.stringify(job, null, 2)}\n`, { encoding: "utf8", mode: 0o600, flag: "wx" });
+		renameSync(tmp, file);
+	} finally {
+		rmSync(tmp, { force: true });
+	}
+	try {
+		const cutoff = Date.now() - JOB_MAX_AGE_MS;
+		for (const entry of readdirSync(dir)) {
+			if (!/^[a-f0-9]{64}\.json$/.test(entry)) continue;
+			const stored = join(dir, entry);
+			const info = statSync(stored, { throwIfNoEntry: false });
+			if (info && info.mtimeMs < cutoff) rmSync(stored, { force: true });
+		}
+	} catch {
+		// Expiry housekeeping must not hide a successfully recorded job.
+	}
 }
 
 export function getVideoJob(queueId: string): SavedVideoJob | undefined {
-	const map = readJobsMap();
-	return map[queueId];
+	const dir = videoJobsDir();
+	let job: SavedVideoJob | undefined;
+	try {
+		job = JSON.parse(readFileSync(join(dir, `${fingerprint(queueId)}.json`), "utf8"));
+	} catch {
+		// Read-only compatibility for records written before per-job persistence.
+		try {
+			const legacy = JSON.parse(readFileSync(`${dir}.json`, "utf8"));
+			if (Object.hasOwn(legacy, queueId)) job = legacy[queueId];
+		} catch {
+			return undefined;
+		}
+	}
+	if (job?.queue_id === queueId && Date.now() - job.created_at < JOB_MAX_AGE_MS) return job;
+	return undefined;
 }
 
 // ── Live catalog & constraints ─────────────────────────────────────
@@ -272,6 +285,18 @@ export function resolveVariantModel(
 	inputs: VideoInputPresence,
 	models: readonly VeniceVideoModel[],
 ): VeniceVideoModel {
+	const resolved = selectVariantModel(baseModelId, inputs, models);
+	if (resolved.model_spec?.offline) {
+		throw new Error(`Venice video model '${resolved.id}' is currently marked offline.`);
+	}
+	return resolved;
+}
+
+function selectVariantModel(
+	baseModelId: string,
+	inputs: VideoInputPresence,
+	models: readonly VeniceVideoModel[],
+): VeniceVideoModel {
 	const byId = new Map(models.map((m) => [m.id, m]));
 	const base = byId.get(baseModelId);
 	if (!base) {
@@ -283,10 +308,6 @@ export function resolveVariantModel(
 			`Unknown Venice video model '${baseModelId}'. Run /videomodel or check live catalog (e.g. ${sample}).`,
 		);
 	}
-	if (base.model_spec?.offline) {
-		throw new Error(`Venice video model '${baseModelId}' is currently marked offline.`);
-	}
-
 	const targetKind: "text-to-video" | "image-to-video" | "reference-to-video" =
 		inputs.hasReferenceImages
 			? "reference-to-video"
@@ -658,7 +679,8 @@ export async function quoteVideo(
 			return quote;
 		}
 		lastError = new Error(formatVeniceError(res.status, parsed, text, "Venice /video/quote"));
-		if ((res.status === 429 || res.status === 503) && attempt < 2) {
+		// One layer owns 429 failover: do not re-enter the pool after refusal.
+		if (res.status === 503 && attempt < 2) {
 			await sleep(500 * 2 ** attempt, options?.signal);
 			continue;
 		}
@@ -667,9 +689,31 @@ export async function quoteVideo(
 	throw lastError ?? new Error("Venice /video/quote failed");
 }
 
+// In-process fetch contract with ACB's venice-key-pool. The pool fills an
+// empty marker with the successful queue key's SHA-256; a filled marker pins
+// retrieval/cleanup to that exact key. This never puts a key in the job log.
+const AFFINITY = Symbol.for("acb.veniceKeyPool.affinity.v1");
+const POOL_PATCHED = Symbol.for("acb.veniceKeyPool.fetch");
+type PoolFetch = typeof fetch & { [AFFINITY]?: true; [POOL_PATCHED]?: true };
+
+function jobAuth(fetchImpl: PoolFetch, apiKey: string, requiredKeyId?: string) {
+	const headers = new Headers({ "Content-Type": "application/json" });
+	if (apiKey) headers.set("Authorization", `Bearer ${apiKey}`);
+	const affinity = { keyId: requiredKeyId };
+	if (!fetchImpl[AFFINITY]) {
+		if (requiredKeyId && (!apiKey || fingerprint(apiKey) !== requiredKeyId)) {
+			throw new Error("The Venice key that queued this video is unavailable. Restore that credential to collect the job.");
+		}
+		// An older pool understands solo, not affinity. Prevent its silent rotation.
+		if (fetchImpl[POOL_PATCHED]) headers.set("x-acb-venice-solo", "1");
+	}
+	return { headers, [AFFINITY]: affinity };
+}
+
 export interface QueueVideoResult {
 	model: string;
 	queue_id: string;
+	key_id: string;
 	download_url?: string;
 }
 
@@ -680,14 +724,12 @@ export async function queueVideo(
 ): Promise<QueueVideoResult> {
 	const f = options?.fetchImpl ?? fetch;
 	let lastError: Error | undefined;
-	// Only retry 429/503 (never 500) so we never risk double-billing a queued job.
+	// 429 failover belongs to the pool. Leave the existing 503-only retry.
 	for (let attempt = 0; attempt <= 2; attempt++) {
+		const auth = jobAuth(f, apiKey);
 		const res = await f(`${VENICE_BASE}/video/queue`, {
+			...auth,
 			method: "POST",
-			headers: {
-				Authorization: `Bearer ${apiKey}`,
-				"Content-Type": "application/json",
-			},
 			body: JSON.stringify(queueBody),
 			signal: withTimeout(options?.signal, DEFAULT_HTTP_TIMEOUT_MS),
 		});
@@ -700,6 +742,7 @@ export async function queueVideo(
 			return {
 				model: typeof parsed.model === "string" ? parsed.model : String(queueBody.model),
 				queue_id: parsed.queue_id,
+				key_id: auth[AFFINITY].keyId ?? fingerprint(apiKey),
 				download_url:
 					typeof parsed.download_url === "string" && parsed.download_url.length > 0
 						? parsed.download_url
@@ -707,7 +750,7 @@ export async function queueVideo(
 			};
 		}
 		lastError = new Error(formatVeniceError(res.status, parsed, text, "Venice /video/queue"));
-		if ((res.status === 429 || res.status === 503) && attempt < 2) {
+		if (res.status === 503 && attempt < 2) {
 			await sleep(1000 * 2 ** attempt, options?.signal);
 			continue;
 		}
@@ -719,18 +762,20 @@ export async function queueVideo(
 export async function completeVideo(
 	apiKey: string,
 	queueId: string,
-	options?: { fetchImpl?: typeof fetch },
+	options?: { keyId?: string; fetchImpl?: typeof fetch },
 ): Promise<void> {
 	const f = options?.fetchImpl ?? fetch;
-	await f(`${VENICE_BASE}/video/complete`, {
-		method: "POST",
-		headers: {
-			Authorization: `Bearer ${apiKey}`,
-			"Content-Type": "application/json",
-		},
-		body: JSON.stringify({ queue_id: queueId }),
-		signal: AbortSignal.timeout(15_000),
-	}).catch(() => {});
+	try {
+		const res = await f(`${VENICE_BASE}/video/complete`, {
+			...jobAuth(f, apiKey, options?.keyId ?? fingerprint(apiKey)),
+			method: "POST",
+			body: JSON.stringify({ queue_id: queueId }),
+			signal: AbortSignal.timeout(15_000),
+		});
+		await res.body?.cancel();
+	} catch {
+		// Best-effort cleanup: the video is already safely stored.
+	}
 }
 
 export interface PollProgress {
@@ -748,12 +793,14 @@ export type PollOutcome =
 export interface PollVideoOptions {
 	apiKey: string;
 	queueId: string;
+	keyId?: string;
 	downloadUrl?: string;
 	signal?: AbortSignal;
 	pollIntervalMs?: number;
 	deadlineMs?: number;
 	maxTransientErrors?: number;
 	fetchImpl?: typeof fetch;
+	sleepImpl?: typeof sleep;
 	onProgress?: (progress: PollProgress) => void;
 }
 
@@ -768,6 +815,9 @@ const TERMINAL_FAILURE_STATUSES = new Set([
 
 export async function pollVideoJob(opts: PollVideoOptions): Promise<PollOutcome> {
 	const f = opts.fetchImpl ?? fetch;
+	const wait = opts.sleepImpl ?? sleep;
+	// Old jobs have no fingerprint; use the caller's key without pool rotation.
+	const auth = jobAuth(f, opts.apiKey, opts.keyId ?? fingerprint(opts.apiKey));
 	const intervalMs = opts.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
 	const deadlineMs = opts.deadlineMs ?? pollDeadlineMs();
 	const maxTransient = opts.maxTransientErrors ?? MAX_TRANSIENT_POLL_ERRORS;
@@ -789,11 +839,8 @@ export async function pollVideoJob(opts: PollVideoOptions): Promise<PollOutcome>
 		let res: Response;
 		try {
 			res = await f(`${VENICE_BASE}/video/retrieve`, {
+				...auth,
 				method: "POST",
-				headers: {
-					Authorization: `Bearer ${opts.apiKey}`,
-					"Content-Type": "application/json",
-				},
 				body: JSON.stringify({
 					queue_id: opts.queueId,
 					delete_media_on_completion: false,
@@ -817,7 +864,7 @@ export async function pollVideoJob(opts: PollVideoOptions): Promise<PollOutcome>
 			if (remaining <= 0) {
 				return { status: "timeout", queueId: opts.queueId, elapsedMs: Date.now() - started };
 			}
-			await sleep(Math.min(backoff, remaining), opts.signal);
+			await wait(Math.min(backoff, remaining), opts.signal);
 			continue;
 		}
 
@@ -843,7 +890,7 @@ export async function pollVideoJob(opts: PollVideoOptions): Promise<PollOutcome>
 							`Job ${opts.queueId} completed with status=COMPLETED, but no download_url is available.`,
 						);
 					}
-					const dlRes = await fetchWithRetries(opts.downloadUrl, opts.signal, f);
+					const dlRes = await fetchWithRetries(opts.downloadUrl, opts.signal, f, wait);
 					return {
 						status: "completed",
 						response: dlRes,
@@ -885,7 +932,7 @@ export async function pollVideoJob(opts: PollVideoOptions): Promise<PollOutcome>
 				if (remaining <= 0) {
 					return { status: "timeout", queueId: opts.queueId, elapsedMs: Date.now() - started };
 				}
-				await sleep(Math.min(intervalMs, remaining), opts.signal);
+				await wait(Math.min(intervalMs, remaining), opts.signal);
 				continue;
 			}
 			// Raw binary video stream
@@ -908,7 +955,7 @@ export async function pollVideoJob(opts: PollVideoOptions): Promise<PollOutcome>
 				if (remaining <= 0) {
 					return { status: "timeout", queueId: opts.queueId, elapsedMs: Date.now() - started };
 				}
-				await sleep(Math.min(backoff, remaining), opts.signal);
+				await wait(Math.min(backoff, remaining), opts.signal);
 				continue;
 			}
 		}
@@ -921,33 +968,30 @@ export async function pollVideoJob(opts: PollVideoOptions): Promise<PollOutcome>
 async function fetchWithRetries(
 	url: string,
 	signal: AbortSignal | undefined,
-	f: typeof fetch,
+	f: PoolFetch,
+	wait: typeof sleep,
 ): Promise<Response> {
-	let lastError: Error | undefined;
-	for (let attempt = 0; attempt <= 2; attempt++) {
+	// A pre-signed URL does not need a bearer, even on Venice's own host.
+	const solo = (f[AFFINITY] || f[POOL_PATCHED]) && new URL(url).hostname === new URL(VENICE_BASE).hostname;
+	for (let attempt = 0; ; attempt++) {
+		if (attempt > 0) await wait(1000 * 2 ** (attempt - 1), signal);
+		let res: Response;
 		try {
-			const res = await f(url, {
+			res = await f(url, {
 				method: "GET",
+				headers: solo ? { "x-acb-venice-solo": "1" } : undefined,
 				signal: withTimeout(signal, DEFAULT_DOWNLOAD_TIMEOUT_MS),
 			});
-			if (res.ok) return res;
-			lastError = new Error(`Download from Venice download_url failed (${res.status})`);
-			if ((res.status === 429 || res.status >= 500) && attempt < 2) {
-				await sleep(1000 * 2 ** attempt, signal);
-				continue;
-			}
-			throw lastError;
 		} catch (err) {
-			if (signal?.aborted) throw err;
-			lastError = err instanceof Error ? err : new Error(String(err));
-			if (attempt < 2) {
-				await sleep(1000 * 2 ** attempt, signal);
-				continue;
-			}
-			throw lastError;
+			if (signal?.aborted || attempt >= 2) throw err;
+			continue;
+		}
+		if (res.ok) return res;
+		await res.body?.cancel().catch(() => {});
+		if (signal?.aborted || attempt >= 2 || (res.status !== 429 && res.status < 500)) {
+			throw new Error(`Download from Venice download_url failed (${res.status})`);
 		}
 	}
-	throw lastError ?? new Error("Download failed");
 }
 
 // ── Magic bytes & upload persistence + poster frame ────────────────
@@ -981,74 +1025,6 @@ export function detectVideoContainer(header: Buffer): DetectedVideoContainer | n
 		return { ext: "webm", mime: "video/webm" };
 	}
 	return null;
-}
-
-function reservationOwner(name: string): number | null {
-	const match = name.match(/^\.acb-upload-reservation-(\d+)-/);
-	if (!match) return null;
-	const pid = Number(match[1]);
-	return Number.isSafeInteger(pid) && pid > 0 ? pid : null;
-}
-
-function processIsGone(pid: number): boolean {
-	try {
-		process.kill(pid, 0);
-		return false;
-	} catch (error) {
-		return (error as NodeJS.ErrnoException).code === "ESRCH";
-	}
-}
-
-async function withQuotaReservation<T>(
-	outputDir: string,
-	requiredBytes: number,
-	operation: () => Promise<T>,
-): Promise<T> {
-	const quotaBytes = maxUploadStorageBytes();
-	if (quotaBytes === null) return operation();
-
-	for (const entry of await readdir(outputDir, { withFileTypes: true })) {
-		if (!entry.isFile()) continue;
-		const pid = reservationOwner(entry.name);
-		if (pid !== null && processIsGone(pid)) {
-			await unlink(join(outputDir, entry.name)).catch((err: NodeJS.ErrnoException) => {
-				if (err.code !== "ENOENT") throw err;
-			});
-		}
-	}
-
-	const reservation = join(
-		outputDir,
-		`${UPLOAD_RESERVATION_PREFIX}${process.pid}-${randomUUID()}`,
-	);
-	const handle = await open(reservation, "wx", 0o600);
-	let prepErr: unknown;
-	try {
-		await handle.truncate(requiredBytes);
-	} catch (err) {
-		prepErr = err;
-	}
-	try {
-		await handle.close();
-	} catch (err) {
-		prepErr ??= err;
-	}
-	if (prepErr) {
-		await unlink(reservation).catch(() => {});
-		throw prepErr;
-	}
-
-	try {
-		const allocated = await uploadStorageUsageBytes(outputDir);
-		if (allocated > quotaBytes) {
-			throw new UploadStorageQuotaError(allocated - requiredBytes, requiredBytes, quotaBytes);
-		}
-		return await operation();
-	} finally {
-		await unlink(reservation).catch((err: NodeJS.ErrnoException) => {
-			if (err.code !== "ENOENT") throw err;
-		});
-	}
 }
 
 export interface PersistedVideo {
@@ -1098,7 +1074,7 @@ export async function generatePosterFrame(
 			await unlink(posterStaging).catch(() => {});
 			return undefined;
 		}
-		await withQuotaReservation(outputDir, info.size, async () => {
+		await withUploadStorageQuota(outputDir, info.size, async () => {
 			await rename(posterStaging, posterTarget);
 		});
 		return { posterUrl: `${OUTPUT_URL_PREFIX}${posterName}`, posterPath: posterTarget };
@@ -1113,89 +1089,72 @@ export async function persistVideoResponse(
 	outputDir: string,
 	options?: { generatePoster?: boolean },
 ): Promise<PersistedVideo> {
-	ensureOutputDir(outputDir);
-	const limit = maxVideoBytes();
-	const contentLengthHeader = res.headers.get("content-length");
-	if (contentLengthHeader) {
-		const declared = Number(contentLengthHeader);
-		if (Number.isFinite(declared) && declared > limit) {
-			throw new RangeError(`video exceeds PI_VIDEO_MAX_BYTES (${declared} > ${limit})`);
-		}
-	}
-
+	const body = res.body;
+	if (!body) throw new Error("Venice returned an empty video body");
 	const id = randomUUID();
-	const staging = join(outputDir, `.${id}.video.${process.pid}.part`);
-	const handle = await open(staging, "wx", 0o600);
-	let totalBytes = 0;
-	const headerChunks: Buffer[] = [];
-	let headerLen = 0;
-
 	try {
-		if (!res.body) {
-			const buf = Buffer.from(await res.arrayBuffer());
-			totalBytes = buf.length;
-			if (totalBytes > limit) {
-				throw new RangeError(`video exceeds PI_VIDEO_MAX_BYTES (${totalBytes} > ${limit})`);
-			}
-			headerChunks.push(buf.subarray(0, 64));
-			headerLen = Math.min(64, buf.length);
-			await handle.write(buf);
-		} else {
-			const reader = res.body.getReader();
-			while (true) {
-				const { done, value } = await reader.read();
-				if (done) break;
-				if (!value || value.byteLength === 0) continue;
-				totalBytes += value.byteLength;
-				if (totalBytes > limit) {
-					await reader.cancel().catch(() => {});
-					throw new RangeError(`video exceeds PI_VIDEO_MAX_BYTES (${totalBytes} > ${limit})`);
+		const limit = maxVideoBytes();
+		const encoding = res.headers.get("content-encoding")?.toLowerCase();
+		const rawLength = res.headers.get("content-length") ?? "";
+		const length = /^\d+$/.test(rawLength) && (!encoding || encoding === "identity")
+			? Number(rawLength)
+			: undefined;
+		if (length !== undefined && length > limit) {
+			throw new RangeError(`video exceeds PI_VIDEO_MAX_BYTES (${length} > ${limit})`);
+		}
+		// Fetch can decode compressed bodies, so only identity Content-Length is
+		// a bound on written bytes. Missing/encoded length reserves the ceiling.
+		const reserved = length ?? limit;
+		ensureOutputDir(outputDir);
+		const saved = await withUploadStorageQuota(outputDir, reserved, async () => {
+			const staging = join(outputDir, `.${id}.video.${process.pid}.part`);
+			const handle = await open(staging, "wx", 0o600);
+			let bytes = 0;
+			const header = Buffer.alloc(64);
+			let headerLen = 0;
+			try {
+				const reader = body.getReader();
+				try {
+					for (;;) {
+						const { done, value } = await reader.read();
+						if (done) break;
+						bytes += value.byteLength;
+						if (bytes > limit) {
+							throw new RangeError(`video exceeds PI_VIDEO_MAX_BYTES (${bytes} > ${limit})`);
+						}
+						if (bytes > reserved) throw new RangeError("video exceeds its declared Content-Length");
+						const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+						if (headerLen < header.length) headerLen += chunk.copy(header, headerLen);
+						await handle.writeFile(chunk);
+					}
+				} finally {
+					reader.releaseLock();
 				}
-				const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-				if (headerLen < 64) {
-					const take = chunk.subarray(0, 64 - headerLen);
-					headerChunks.push(take);
-					headerLen += take.length;
+				if (bytes === 0) throw new Error("Venice returned an empty video body");
+				const detected = detectVideoContainer(header.subarray(0, headerLen));
+				if (!detected) {
+					throw new Error(
+						`Venice video response failed container magic validation (first bytes: ${header.subarray(0, Math.min(16, headerLen)).toString("hex")})`,
+					);
 				}
-				await handle.write(chunk);
+				await handle.sync();
+				await handle.close();
+				const finalName = `${id}.${detected.ext}`;
+				const videoPath = join(outputDir, finalName);
+				await rename(staging, videoPath);
+				return { videoUrl: `${OUTPUT_URL_PREFIX}${finalName}`, videoPath, mime: detected.mime, bytes };
+			} catch (err) {
+				await handle.close().catch(() => {});
+				await unlink(staging).catch(() => {});
+				throw err;
 			}
-		}
-		await handle.sync();
-		await handle.close();
-
-		if (totalBytes === 0) {
-			throw new Error("Venice returned an empty video body");
-		}
-		const header = Buffer.concat(headerChunks);
-		const detected = detectVideoContainer(header);
-		if (!detected) {
-			throw new Error(
-				`Venice video response failed container magic validation (first bytes: ${header.subarray(0, 16).toString("hex")})`,
-			);
-		}
-
-		const finalName = `${id}.${detected.ext}`;
-		const target = join(outputDir, finalName);
-		await withQuotaReservation(outputDir, totalBytes, async () => {
-			await rename(staging, target);
 		});
-
-		const poster =
-			options?.generatePoster === false
-				? undefined
-				: await generatePosterFrame(target, outputDir, id);
-
-		return {
-			videoUrl: `${OUTPUT_URL_PREFIX}${finalName}`,
-			videoPath: target,
-			posterUrl: poster?.posterUrl,
-			posterPath: poster?.posterPath,
-			mime: detected.mime,
-			bytes: totalBytes,
-		};
+		const poster = options?.generatePoster === false
+			? undefined
+			: await generatePosterFrame(saved.videoPath, outputDir, id);
+		return { ...saved, ...poster };
 	} catch (err) {
-		await handle.close().catch(() => {});
-		await unlink(staging).catch(() => {});
+		await body.cancel().catch(() => {});
 		throw err;
 	}
 }

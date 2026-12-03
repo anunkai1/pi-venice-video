@@ -338,6 +338,16 @@ describe("resolveVariantModel", () => {
 		).toBe("minimax-h3-chili-image-to-video");
 	});
 
+	it("checks offline on the selected variant, not the input model", () => {
+		const base: VeniceVideoModel = { id: "example-text-to-video" };
+		const offline: VeniceVideoModel = { id: "example-image-to-video", model_spec: { offline: true } };
+		const inputs = { hasImage: true, hasEndImage: false, hasReferenceImages: false };
+		expect(() => resolveVariantModel(base.id, inputs, [base, offline])).toThrow(/example-image-to-video.*offline/);
+		expect(resolveVariantModel(base.id, inputs, [
+			{ ...base, model_spec: { offline: true } }, { ...offline, model_spec: { offline: false } },
+		]).id).toBe(offline.id);
+	});
+
 	it("errors clearly for unknown models or image-only models without an image", () => {
 		expect(() =>
 			resolveVariantModel(
@@ -467,6 +477,19 @@ describe("quote & cap gate", () => {
 		).toThrow(CostCapExceededError);
 	});
 
+	it.each([["quote", quoteVideo], ["queue", queueVideo]] as const)("does not re-enter the pool after a final 429 on %s", async (_endpoint, request) => {
+		vi.useFakeTimers();
+		try {
+			const fetchImpl = vi.fn(async () => new Response("limited", { status: 429 }));
+			const result = expect(request("fake-key", {}, { fetchImpl })).rejects.toThrow(/429/);
+			await vi.runAllTimersAsync();
+			await result;
+			expect(fetchImpl).toHaveBeenCalledTimes(1);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("does not retry 500 on /video/queue (avoids double-billing), does retry 503", async () => {
 		let calls = 0;
 		const fail500 = vi.fn(async () => {
@@ -572,6 +595,25 @@ describe("pollVideoJob", () => {
 		expect(outcome.status).toBe("completed");
 		if (outcome.status === "completed") {
 			expect(Buffer.from(await outcome.response.arrayBuffer())).toEqual(makeMp4Bytes("cdn"));
+		}
+	});
+
+	it.each([403, 404, 503])("only retries a retryable download HTTP error (%i)", async (status) => {
+		vi.useFakeTimers();
+		try {
+			const downloadUrl = "https://cdn.venice.test/video.mp4";
+			const download = vi.fn(() => new Response(null, { status }));
+			const fetchImpl: typeof fetch = async (input) => String(input) === downloadUrl ? download() :
+				Response.json({ status: "COMPLETED" });
+			const sleepImpl = vi.fn(async () => {});
+			const result = expect(pollVideoJob({ apiKey: "k", queueId: "q-cdn", downloadUrl, fetchImpl, sleepImpl }))
+				.rejects.toThrow(new RegExp(`download_url failed \\(${status}\\)`));
+			await vi.runAllTimersAsync();
+			await result;
+			expect(download).toHaveBeenCalledTimes(status === 503 ? 3 : 1);
+			expect(sleepImpl.mock.calls).toEqual(status === 503 ? [[1000, undefined], [2000, undefined]] : []);
+		} finally {
+			vi.useRealTimers();
 		}
 	});
 
@@ -731,6 +773,68 @@ describe("detectVideoContainer & persistVideoResponse", () => {
 		expect(detectVideoContainer(Buffer.from("<html>error</html>"))).toBeNull();
 	});
 
+	it("rejects quota before pulling a video body and cancels it", async () => {
+		process.env.AGENTCHATBOX_MAX_UPLOAD_STORAGE_BYTES = "10";
+		const bytes = new Uint8Array(makeMp4Bytes());
+		const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+			controller.enqueue(bytes);
+			controller.close();
+		});
+		const cancel = vi.fn();
+		const response = new Response(new ReadableStream({ pull, cancel }, { highWaterMark: 0 }), {
+			headers: { "content-length": String(bytes.length) },
+		});
+		await expect(persistVideoResponse(response, dir, { generatePoster: false })).rejects.toThrow(UploadStorageQuotaError);
+		expect(pull).not.toHaveBeenCalled();
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(await readdir(dir)).toEqual([]);
+	});
+
+	it("reserves capacity during a live stream and will not write over its claim", async () => {
+		const bytes = new Uint8Array(makeMp4Bytes());
+		process.env.AGENTCHATBOX_MAX_UPLOAD_STORAGE_BYTES = String(bytes.length);
+		const filesDuringPull: string[][] = [];
+		const makeResponse = (length: number) => new Response(new ReadableStream({
+			async pull(controller) {
+				filesDuringPull.push(await readdir(dir));
+				controller.enqueue(bytes);
+				controller.close();
+			},
+		}, { highWaterMark: 0 }), { headers: { "content-length": String(length) } });
+		const results = await Promise.allSettled([
+			persistVideoResponse(makeResponse(bytes.length), dir, { generatePoster: false }),
+			persistVideoResponse(makeResponse(bytes.length), dir, { generatePoster: false }),
+		]);
+		expect(results[0].status).toBe("fulfilled");
+		expect(results[1]).toMatchObject({ status: "rejected", reason: expect.any(UploadStorageQuotaError) });
+		expect(filesDuringPull).toHaveLength(1);
+		expect(filesDuringPull[0]).toEqual(expect.arrayContaining([
+			expect.stringMatching(/^\.acb-upload-reservation-/), expect.stringMatching(/\.part$/),
+		]));
+		delete process.env.AGENTCHATBOX_MAX_UPLOAD_STORAGE_BYTES;
+		await expect(persistVideoResponse(makeResponse(bytes.length - 1), dir, { generatePoster: false }))
+			.rejects.toThrow(/Content-Length/);
+		expect(await readdir(dir)).toEqual([expect.stringMatching(/\.mp4$/)]);
+	});
+
+	it("reserves the configured ceiling for an unknown or compressed length", async () => {
+		vi.stubEnv("PI_VIDEO_MAX_BYTES", "100");
+		process.env.AGENTCHATBOX_MAX_UPLOAD_STORAGE_BYTES = "80";
+		try {
+			for (const headers of [undefined, { "content-encoding": "gzip", "content-length": "16" }]) {
+				const pull = vi.fn((controller: ReadableStreamDefaultController<Uint8Array>) => {
+					controller.enqueue(new Uint8Array(makeMp4Bytes()));
+					controller.close();
+				});
+				const response = new Response(new ReadableStream({ pull }, { highWaterMark: 0 }), { headers });
+				await expect(persistVideoResponse(response, dir, { generatePoster: false })).rejects.toThrow(UploadStorageQuotaError);
+				expect(pull).not.toHaveBeenCalled();
+			}
+		} finally {
+			vi.unstubAllEnvs();
+		}
+	});
+
 	it("writes fresh unique filenames each call, rejects invalid magic, and enforces quota", async () => {
 		const res1 = new Response(new Uint8Array(makeMp4Bytes("1")), { status: 200 });
 		const res2 = new Response(new Uint8Array(makeMp4Bytes("2")), { status: 200 });
@@ -773,7 +877,21 @@ describe("overrides, job recovery, catalog cache, parseVideogenArgs", () => {
 		await rm(homeDir, { recursive: true, force: true });
 	});
 
-	it("resolves override precedence and persists video-jobs.json", async () => {
+	it("keeps independent, private records per queue id and reads legacy jobs", async () => {
+		const configDir = join(homeDir, ".config", "acb");
+		await mkdir(configDir, { recursive: true });
+		const job = (queue_id: string) => ({ queue_id, model: "fixture", created_at: Date.now() });
+		await writeFile(join(configDir, "video-jobs.json"), JSON.stringify({ legacy: job("legacy") }));
+		const ids = ["../first", "other"];
+		await Promise.all(ids.map(async (id) => saveVideoJob(job(id))));
+		for (const id of [...ids, "legacy"]) expect(getVideoJob(id)?.queue_id).toBe(id);
+		const files = await readdir(join(configDir, "video-jobs"), { withFileTypes: true });
+		expect(files.map((entry) => entry.name)).toEqual([
+			expect.stringMatching(/^[a-f0-9]{64}\.json$/), expect.stringMatching(/^[a-f0-9]{64}\.json$/),
+		]);
+	});
+
+	it("resolves override precedence and persists a job record", async () => {
 		expect(resolveVideoModel()).toBe(DEFAULT_VIDEO_MODEL);
 		persistVideoModelOverride("wan-3-0-text-to-video");
 		expect(resolveVideoModel()).toBe("wan-3-0-text-to-video");

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -134,6 +135,48 @@ describe("venice_generate_video failure results carry the queue_id", () => {
 		expect(result.details.queue_id).toBe("q-abort-123");
 		// The id is only useful if the job itself was persisted for collection.
 		expect(getVideoJob("q-abort-123")?.download_url).toBe("https://cdn.example/q.mp4");
+	});
+
+	it("recovers a pooled job with the stored affinity and a private download_url", async () => {
+		const symbol = Symbol.for("acb.veniceKeyPool.affinity.v1");
+		const keyId = createHash("sha256").update("fake-backup").digest("hex");
+		const downloadUrl = "https://cdn.example/job.mp4?token=private-token";
+		const pins: Array<string | undefined> = [];
+		let cdnStatus = 403;
+		const fetch = routedFetch({
+			"/models?type=video": () => jsonResponse({ data: FIXTURE_MODELS }),
+			"/video/quote": () => jsonResponse({ quote: 0.1 }),
+			"/video/queue": (init) => {
+				const affinity = (init as RequestInit & { [symbol]?: { keyId?: string } })[symbol];
+				if (affinity) affinity.keyId = keyId;
+				return jsonResponse({ queue_id: "q-recovery", download_url: downloadUrl });
+			},
+			"/video/retrieve": (init) => {
+				pins.push((init as RequestInit & { [symbol]?: { keyId?: string } })[symbol]?.keyId);
+				return jsonResponse({ status: "COMPLETED" });
+			},
+			[downloadUrl]: () => new Response(new Uint8Array(makeMp4Bytes()), { status: cdnStatus }),
+			"/video/complete": (init) => {
+				pins.push((init as RequestInit & { [symbol]?: { keyId?: string } })[symbol]?.keyId);
+				return jsonResponse({});
+			},
+		});
+		vi.stubGlobal("fetch", Object.assign(fetch, { [symbol]: true }));
+
+		const generated = await loadExtension().tools.get("venice_generate_video")!
+			.execute("queue", { prompt: "fixture" }, undefined, undefined, {});
+		expect(generated.isError).toBe(true);
+		expect(generated.content[0].text).toContain("download_url");
+		expect(generated.content[0].text).toContain("saved privately");
+		expect(JSON.stringify(generated)).not.toContain("private-token");
+		expect(getVideoJob("q-recovery")).toMatchObject({ key_id: keyId, download_url: downloadUrl });
+
+		process.env.VENICE_API_KEY = "changed-caller-key";
+		cdnStatus = 200;
+		const recovered = await loadExtension().tools.get("venice_video_result")!
+			.execute("recover", { queue_id: "q-recovery" }, undefined, undefined, {});
+		expect(recovered.details.status).toBe("completed");
+		expect(pins).toEqual([keyId, keyId, keyId]);
 	});
 
 	it("names the queued job when saving the downloaded video fails", async () => {

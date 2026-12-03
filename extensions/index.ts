@@ -115,7 +115,7 @@ const VideoResultParams = Type.Object({
 	download_url: Type.Optional(
 		Type.String({
 			description:
-				"Optional pre-signed download_url from /video/queue if the job isn't in local ~/.config/acb/video-jobs.json.",
+				"Optional pre-signed download_url from /video/queue if it isn't already saved in the local job record.",
 		}),
 	),
 });
@@ -176,12 +176,12 @@ function formatCompletedLines(opts: {
 
 /** Failure text for a job that was queued (and possibly billed) before the
  *  error, so the paid media can still be collected instead of stranded. */
-function queueRecoveryHint(queueId: string | undefined): string {
+function queueRecoveryHint(queueId: string | undefined, downloadUrl?: string): string {
 	if (!queueId) return "";
-	return (
-		`\n\nVenice job \`${queueId}\` was queued before this failure; its media can still be collected ` +
-		`with \`venice_video_result(queue_id: "${queueId}")\`.`
-	);
+	const downloadHint = !downloadUrl ? "" : getVideoJob(queueId)?.download_url === downloadUrl
+		? " The pre-signed `download_url` is saved privately in the job record and will be reused automatically."
+		: " If needed, supply the original `download_url` privately; it is not in the saved job record.";
+	return `\n\nCollect Venice job \`${queueId}\` with \`venice_video_result(queue_id: "${queueId}")\`.${downloadHint}`;
 }
 
 // ── /videogen argument parser ──────────────────────────────────────
@@ -365,6 +365,7 @@ export default function (pi: ExtensionAPI): void {
 				saveVideoJob({
 					queue_id: queued.queue_id,
 					model: queued.model,
+					key_id: queued.key_id,
 					download_url: queued.download_url,
 					prompt,
 					quote_usd: quoteUsd,
@@ -377,6 +378,7 @@ export default function (pi: ExtensionAPI): void {
 				const outcome = await pollVideoJob({
 					apiKey,
 					queueId: queued.queue_id,
+					keyId: queued.key_id,
 					downloadUrl: queued.download_url,
 					signal,
 					onProgress: (p) => {
@@ -415,15 +417,13 @@ export default function (pi: ExtensionAPI): void {
 									`Video generation timed out after ${elapsedS}s, but the Venice job is still running.\n` +
 									`- model: \`${queued.model}\`\n` +
 									`- quote: $${quoteUsd.toFixed(4)} USD\n` +
-									`- queue_id: \`${queued.queue_id}\`\n\n` +
-									`Call \`venice_video_result(queue_id: "${queued.queue_id}")\` to collect the video once ready.`,
+									`- queue_id: \`${queued.queue_id}\`` + queueRecoveryHint(queued.queue_id, queued.download_url),
 							},
 						],
 						details: {
 							status: "timeout",
 							model: queued.model,
 							queue_id: queued.queue_id,
-							download_url: queued.download_url,
 							quote_usd: quoteUsd,
 							elapsed_s: elapsedS,
 						},
@@ -431,7 +431,7 @@ export default function (pi: ExtensionAPI): void {
 				}
 
 				const persisted = await persistVideoResponse(outcome.response, resolveOutputDir());
-				await completeVideo(apiKey, queued.queue_id);
+				await completeVideo(apiKey, queued.queue_id, { keyId: queued.key_id });
 
 				return {
 					content: [
@@ -473,7 +473,7 @@ export default function (pi: ExtensionAPI): void {
 					content: [
 						{
 							type: "text",
-							text: `Error generating video: ${msg}${queueRecoveryHint(queuedJob?.queue_id)}`,
+							text: `Error generating video: ${msg}${queueRecoveryHint(queuedJob?.queue_id, queuedJob?.download_url)}`,
 						},
 					],
 					details: {
@@ -494,14 +494,6 @@ export default function (pi: ExtensionAPI): void {
 			"Collect a previously queued Venice video job by queue_id (used after a timeout or pi restart).",
 		parameters: VideoResultParams,
 		async execute(_callId, params, signal, onUpdate, _ctx) {
-			const apiKey = getVeniceKey();
-			if (!apiKey) {
-				return {
-					isError: true,
-					content: [{ type: "text", text: "Error: VENICE_API_KEY is not set." }],
-					details: { error: "VENICE_API_KEY missing" },
-				};
-			}
 			const queueId = String(params.queue_id ?? "").trim();
 			if (!queueId) {
 				return {
@@ -512,6 +504,14 @@ export default function (pi: ExtensionAPI): void {
 			}
 
 			const saved = getVideoJob(queueId);
+			const apiKey = getVeniceKey() ?? "";
+			if (!apiKey && !saved?.key_id) {
+				return {
+					isError: true,
+					content: [{ type: "text", text: "Error: VENICE_API_KEY is not set." }],
+					details: { error: "VENICE_API_KEY missing" },
+				};
+			}
 			const model = params.model?.trim() || saved?.model || "venice-video";
 			const downloadUrl = params.download_url?.trim() || saved?.download_url;
 
@@ -519,6 +519,7 @@ export default function (pi: ExtensionAPI): void {
 				const outcome = await pollVideoJob({
 					apiKey,
 					queueId,
+					keyId: saved?.key_id,
 					downloadUrl,
 					signal,
 					onProgress: (p) => {
@@ -546,7 +547,7 @@ export default function (pi: ExtensionAPI): void {
 						content: [
 							{
 								type: "text",
-								text: `Job \`${queueId}\` (${model}) is still processing after ${elapsedS}s. Call \`venice_video_result(queue_id: "${queueId}")\` again to continue waiting.`,
+								text: `Job \`${queueId}\` (${model}) is still processing after ${elapsedS}s.${queueRecoveryHint(queueId, downloadUrl)}`,
 							},
 						],
 						details: { status: "timeout", queue_id: queueId, model, elapsed_s: elapsedS },
@@ -554,7 +555,7 @@ export default function (pi: ExtensionAPI): void {
 				}
 
 				const persisted = await persistVideoResponse(outcome.response, resolveOutputDir());
-				await completeVideo(apiKey, queueId);
+				await completeVideo(apiKey, queueId, { keyId: saved?.key_id });
 
 				return {
 					content: [
@@ -590,7 +591,7 @@ export default function (pi: ExtensionAPI): void {
 				const msg = err instanceof Error ? err.message : String(err);
 				return {
 					isError: true,
-					content: [{ type: "text", text: `Error collecting video ${queueId}: ${msg}` }],
+					content: [{ type: "text", text: `Error collecting video ${queueId}: ${msg}${queueRecoveryHint(queueId, downloadUrl)}` }],
 					details: { error: msg, queue_id: queueId },
 				};
 			}
@@ -705,6 +706,7 @@ export default function (pi: ExtensionAPI): void {
 				saveVideoJob({
 					queue_id: queued.queue_id,
 					model: queued.model,
+					key_id: queued.key_id,
 					download_url: queued.download_url,
 					prompt: parsed.prompt,
 					quote_usd: quoteUsd,
@@ -734,6 +736,7 @@ export default function (pi: ExtensionAPI): void {
 				const outcome = await pollVideoJob({
 					apiKey,
 					queueId: queued.queue_id,
+					keyId: queued.key_id,
 					downloadUrl: queued.download_url,
 					onProgress: (p) => {
 						const now = Date.now();
@@ -759,8 +762,8 @@ export default function (pi: ExtensionAPI): void {
 					pi.sendMessage({
 						customType: "note",
 						content:
-							`**🎬 /videogen** — ⏱ timed out after ${elapsedS}s\n\n` +
-							`**queue_id:** \`${queued.queue_id}\` — ask the assistant to run \`venice_video_result(queue_id: "${queued.queue_id}")\``,
+							`**🎬 /videogen** — ⏱ timed out after ${elapsedS}s` +
+							queueRecoveryHint(queued.queue_id, queued.download_url),
 						display: true,
 						details: {
 							source: "videogen",
@@ -775,7 +778,7 @@ export default function (pi: ExtensionAPI): void {
 				}
 
 				const persisted = await persistVideoResponse(outcome.response, resolveOutputDir());
-				await completeVideo(apiKey, queued.queue_id);
+				await completeVideo(apiKey, queued.queue_id, { keyId: queued.key_id });
 				const meta = [
 					queued.model,
 					built.duration,
@@ -818,7 +821,7 @@ export default function (pi: ExtensionAPI): void {
 				pi.sendMessage({
 					customType: "note",
 					content:
-						`**🎬 /videogen** — failed: ${msg}${queueRecoveryHint(queuedJob?.queue_id)}\n\n` +
+						`**🎬 /videogen** — failed: ${msg}${queueRecoveryHint(queuedJob?.queue_id, queuedJob?.download_url)}\n\n` +
 						`**Prompt:** ${displayedPrompt}`,
 					display: true,
 					details: {
